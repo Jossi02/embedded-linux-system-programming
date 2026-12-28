@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
+#include <linux/spinlock.h>
 #include <linux/timer.h>
 
 #define HIGH 1
@@ -17,27 +18,60 @@ static int sw_irq[4];
 
 // 타이머 및 상태 전역 변수 
 static struct timer_list timer;
+static DEFINE_SPINLOCK(state_lock);
 static int alarm_status = LOW; // 알람 활성화 상태
 static int led_status = LOW;   // LED 점멸 상태
 
+// state_lock을 잡은 상태에서 알람과 LED를 정지
+static void stop_alarm(void) {
+    int i;
+
+    alarm_status = LOW;
+    led_status = LOW;
+    del_timer(&timer);
+    for (i = 0; i < 4; i++)
+        gpio_set_value(led[i], LOW);
+}
+
+static void stop_timer(void) {
+    unsigned long flags;
+
+    spin_lock_irqsave(&state_lock, flags);
+    stop_alarm();
+    spin_unlock_irqrestore(&state_lock, flags);
+    del_timer_sync(&timer);
+}
+
 // 타이머 콜백 2초 간격으로 호출
 static void timer_cb(struct timer_list *timer) {
+    unsigned long flags;
     int i;
+
+    spin_lock_irqsave(&state_lock, flags);
+    // 정지 직후 새 감지로 다시 예약된 경우 이번 콜백은 건너뜀
+    if (timer_pending(timer))
+        goto out;
+
     // 알람이 활성화된 경우에만 동작
     if (alarm_status == HIGH) {
         led_status = !led_status;
 
         for(i = 0; i < 4; i++) {
-            gpio_direction_output(led[i], led_status);
+            gpio_set_value(led[i], led_status);
         }
 
         mod_timer(timer, jiffies + HZ * 2);
     }
+out:
+    spin_unlock_irqrestore(&state_lock, flags);
 }
 
 // PIR 인터럽트 핸들러: 물체 감지 시 동작
 irqreturn_t pir_irq_handler(int irq, void *dev_id) {
+    unsigned long flags;
     int i;
+
+    spin_lock_irqsave(&state_lock, flags);
     // 알람이 꺼져있을 때만 동작 시작
     if (alarm_status == LOW) {
         printk(KERN_INFO "PIR Detected! Alarm Start.\n");
@@ -46,29 +80,26 @@ irqreturn_t pir_irq_handler(int irq, void *dev_id) {
         
         // 즉시 모든 LED 켜기 
         for(i = 0; i < 4; i++) {
-            gpio_direction_output(led[i], led_status);
+            gpio_set_value(led[i], led_status);
         }
         
         mod_timer(&timer, jiffies + HZ * 2);
     }
+    spin_unlock_irqrestore(&state_lock, flags);
     return IRQ_HANDLED;
 }
 
 // 스위치 인터럽트 핸들러: 스위치 누르면 동작 
 irqreturn_t sw_irq_handler(int irq, void *dev_id) {
-    int i;
+    unsigned long flags;
+
+    spin_lock_irqsave(&state_lock, flags);
     // 알람이 켜져있을 때만 동작 (알람 종료)
     if (alarm_status == HIGH) {
         printk(KERN_INFO "Switch Pressed! Alarm Stop.\n");
-        alarm_status = LOW;
-        
-        del_timer(&timer);
-
-        // 모든 LED 끄기 
-        for(i = 0; i < 4; i++) {
-            gpio_direction_output(led[i], LOW);
-        }
+        stop_alarm();
     }
+    spin_unlock_irqrestore(&state_lock, flags);
     return IRQ_HANDLED;
 }
 
@@ -95,6 +126,11 @@ static int assign3_init(void) {
         }
         led_count++;
 
+        if (gpio_cansleep(led[i])) {
+            res = -EOPNOTSUPP;
+            printk(KERN_ERR "assign3: LED GPIO %d can sleep\n", led[i]);
+            goto err_resources;
+        }
         res = gpio_direction_output(led[i], LOW); // 초기 상태 OFF
         if (res < 0) {
             printk(KERN_ERR "assign3: LED direction failed: %d\n", res);
@@ -170,10 +206,10 @@ err_resources:
         sw_irq_count--;
         free_irq(sw_irq[sw_irq_count], &sw[sw_irq_count]);
     }
-    if (pir_irq_requested)
+    if (pir_irq_requested) {
         free_irq(pir_irq, &pir_irq);
-    alarm_status = LOW;
-    del_timer_sync(&timer);
+        stop_timer();
+    }
     while (sw_count > 0)
         gpio_free(sw[--sw_count]);
     if (pir_gpio_requested)
@@ -190,14 +226,11 @@ static void assign3_exit(void) {
     for(i = 0; i < 4; i++)
         free_irq(sw_irq[i], &sw[i]);
     free_irq(pir_irq, &pir_irq);
-    alarm_status = LOW;
-    del_timer_sync(&timer);
+    stop_timer();
 
-    // LED 끄기 및 GPIO 해제 
-    for(i = 0; i < 4; i++) {
-        gpio_direction_output(led[i], LOW);
+    // LED GPIO 해제
+    for(i = 0; i < 4; i++)
         gpio_free(led[i]);
-    }
 
     // PIR GPIO 해제
     gpio_free(GPIO);

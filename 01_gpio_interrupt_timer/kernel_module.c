@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
+#include <linux/spinlock.h>
 #include <linux/timer.h>
 
 #define HIGH 1
@@ -24,18 +25,19 @@ static unsigned long last_irq_time = 0;
 
 // 타이머 및 상태 전역 변수
 static struct timer_list timer;
+static DEFINE_SPINLOCK(state_lock);
 static int mode = STOP;
 static int flag = 0;
 static int idx = 0;
 
-// 모드 변경 로직
+// state_lock을 잡은 상태에서 모드, LED, 타이머를 함께 갱신
 static void update_mode(int new_mode) {
     int i;
     mode = new_mode;
     del_timer(&timer);
 	// STOP, MANUAL이면 끄기
     for (i = 0; i < 4; i++) {
-        gpio_direction_output(led[i], LOW);
+        gpio_set_value(led[i], LOW);
         if (mode == STOP || mode == MANUAL) {
          	manual_state[i] = 0;
         }
@@ -49,22 +51,38 @@ static void update_mode(int new_mode) {
     }
 }
 
+static void stop_timer(void) {
+    unsigned long flags;
+
+    spin_lock_irqsave(&state_lock, flags);
+    update_mode(STOP);
+    spin_unlock_irqrestore(&state_lock, flags);
+    del_timer_sync(&timer);
+}
+
 // 타이머 콜백
 static void timer_cb(struct timer_list* timer) {
+    unsigned long flags;
     int i;
+
+    spin_lock_irqsave(&state_lock, flags);
+    // 실행 중 모드가 바뀌어 다시 예약된 경우 이번 콜백은 건너뜀
+    if (timer_pending(timer))
+        goto out;
+
 	// 전체모드
     if (mode == BLINK_ALL) {
         flag = !flag;
         for (i = 0; i < 4; i++) {
-        	gpio_direction_output(led[i], flag);
+            gpio_set_value(led[i], flag);
         }
     }
     // 개별모드
     else if (mode == SHIFT) {
         for (i = 0; i < 4; i++) {
-        	gpio_direction_output(led[i], LOW);
+            gpio_set_value(led[i], LOW);
         }
-        gpio_direction_output(led[idx], HIGH);
+        gpio_set_value(led[idx], HIGH);
 
         idx++;
         if (idx >= 4) idx = 0;
@@ -73,13 +91,18 @@ static void timer_cb(struct timer_list* timer) {
     if (mode == BLINK_ALL || mode == SHIFT) {
         mod_timer(timer, jiffies + HZ * 2);
     }
+out:
+    spin_unlock_irqrestore(&state_lock, flags);
 }
 
 // 스위치 인터럽트 핸들러
 irqreturn_t irq_handler(int irq, void* dev_id) {
+    unsigned long flags;
+
+    spin_lock_irqsave(&state_lock, flags);
     // 디바운싱 조건문
     if (jiffies - last_irq_time < msecs_to_jiffies(200)) {
-        return IRQ_HANDLED;
+        goto out;
     }
     last_irq_time = jiffies;
     
@@ -91,12 +114,12 @@ irqreturn_t irq_handler(int irq, void* dev_id) {
         else if (irq == sw_irq[2]) target = 2;
         else if (irq == sw_irq[3]) {
             update_mode(STOP);
-            return IRQ_HANDLED;
+            goto out;
         }
 
         if (target != -1) {
             manual_state[target] = !manual_state[target];
-            gpio_direction_output(led[target], manual_state[target]);
+            gpio_set_value(led[target], manual_state[target]);
         }
     }
     // 수동모드 아닐때
@@ -114,6 +137,8 @@ irqreturn_t irq_handler(int irq, void* dev_id) {
             update_mode(STOP);
         }
     }
+out:
+    spin_unlock_irqrestore(&state_lock, flags);
     return IRQ_HANDLED;
 }
 
@@ -137,6 +162,11 @@ static int assign1_init(void) {
         }
         led_count++;
 
+        if (gpio_cansleep(led[i])) {
+            res = -EOPNOTSUPP;
+            printk(KERN_ERR "assign1: LED GPIO %d can sleep\n", led[i]);
+            goto err_resources;
+        }
         res = gpio_direction_output(led[i], LOW); // 초기 상태 OFF
         if (res < 0) {
             printk(KERN_ERR "assign1: LED direction failed: %d\n", res);
@@ -144,7 +174,7 @@ static int assign1_init(void) {
         }
     }
 
-    // Switch GPIO 요청 및 인터럽트 등록
+    // IRQ 등록 전에 모든 Switch GPIO와 IRQ 번호를 준비
     for(i = 0; i < 4; i++) {
         res = gpio_request(sw[i], "SW");
         if (res < 0) {
@@ -164,7 +194,9 @@ static int assign1_init(void) {
             printk(KERN_ERR "assign1: gpio_to_irq failed: %d\n", res);
             goto err_resources;
         }
+    }
 
+    for (i = 0; i < 4; i++) {
         res = request_irq(sw_irq[i], (irq_handler_t)irq_handler,
             IRQF_TRIGGER_RISING, "SW_IRQ", &sw[i]);
 
@@ -178,12 +210,13 @@ static int assign1_init(void) {
     return 0;
 
 err_resources:
-    while (irq_count > 0) {
-        irq_count--;
-        free_irq(sw_irq[irq_count], &sw[irq_count]);
+    if (irq_count > 0) {
+        while (irq_count > 0) {
+            irq_count--;
+            free_irq(sw_irq[irq_count], &sw[irq_count]);
+        }
+        stop_timer();
     }
-    mode = STOP;
-    del_timer_sync(&timer);
     while (sw_count > 0)
         gpio_free(sw[--sw_count]);
     while (led_count > 0)
@@ -198,14 +231,11 @@ static void assign1_exit(void) {
     for (i = 0; i < 4; i++)
         free_irq(sw_irq[i], &sw[i]);
 
-    mode = STOP;
-    del_timer_sync(&timer);
+    stop_timer();
 
-	// LED 끄기 및 GPIO 해제
-    for (i = 0; i < 4; i++) {
-        gpio_direction_output(led[i], LOW);
+    // LED GPIO 해제
+    for (i = 0; i < 4; i++)
         gpio_free(led[i]);
-    }
     // Switch GPIO 해제
     for (i = 0; i < 4; i++)
         gpio_free(sw[i]);
